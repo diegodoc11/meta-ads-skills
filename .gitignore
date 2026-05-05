@@ -1,0 +1,28 @@
+# Credentials — NEVER commit these
+.env
+.env-*
+*.token
+*.secret
+
+# Skill workspace artifacts (test results, eval outputs)
+*-workspace/
+evals/iteration-*/
+evals/feedback.json
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python (in case anyone hacks on the scripts)
+__pycache__/
+*.pyc
+.venv/
+venv/
