@@ -1,6 +1,6 @@
 ---
 name: meta-ads
-description: Operación del Meta Ads CLI (`meta`) ya instalado. Úsalo cuando el usuario quiera listar/crear/actualizar campañas, ad sets, ads, creatives, querys de insights con filtros y breakdowns, o manejar catálogos y datasets de Meta. Incluye recipes (reporte diario de spend/CTR/conversions, crear campaña en PAUSED para A/B, audit de cuenta, automatización con jq) y patrones de output (table/json/plain). Si el CLI aún no está instalado, redirige al skill `meta-ads-setup`. Triggers: "meta ads campaign list/create", "insights de mi cuenta meta", "crear campaña meta", "reporte de ads", "spend de la última semana", "ROAS de campaña X", "crear ad creative", "listar adsets meta".
+description: Operación del Meta Ads CLI (`meta`) ya instalado. Úsalo cuando el usuario quiera listar/crear/actualizar campañas, ad sets, ads, creatives, querys de insights con filtros y breakdowns, o manejar catálogos y datasets de Meta. Incluye recipes (reporte diario de spend/CTR/conversions, crear campaña en PAUSED para A/B, audit de cuenta, automatización con jq), patrones de output (table/json/plain) y **segmentación avanzada (intereses, edad, género, públicos) vía el SDK `facebook-business` incluido** — porque el CLI solo segmenta por país. Si el CLI aún no está instalado, redirige al skill `meta-ads-setup`. Triggers: "meta ads campaign list/create", "insights de mi cuenta meta", "crear campaña meta", "reporte de ads", "spend de la última semana", "ROAS de campaña X", "crear ad creative", "listar adsets meta", "segmentar por intereses", "poner intereses/edad/género en el adset", "cómo segmentar en meta ads", "targeting detallado".
 ---
 
 # Meta Ads CLI — Uso operativo
@@ -57,6 +57,7 @@ meta ads dataset connect <DATASET_ID> --ad-account-id <AD_ACC_ID> --catalog-id <
 - IDs de ad account siempre con prefijo `act_`
 - Output formats globales: `-o table` (default, humano), `-o json` (para `jq`), `-o plain` (para `awk/cut/sort`)
 - Modo no interactivo: `--no-input --force` (para CI/scripts)
+- **Segmentación: el CLI solo hace país** (`--targeting-countries`). Intereses, edad, género, comportamientos, públicos y placements se hacen con el SDK incluido → ver sección **Segmentación avanzada** más abajo. (No existe `meta ads targeting search`.)
 
 ---
 
@@ -139,6 +140,111 @@ Otros breakdowns útiles: `country`, `region`, `publisher_platform`, `platform_p
 
 ---
 
+## Segmentación avanzada: intereses, edad, género (el CLI NO puede — usa el SDK)
+
+⚠️ **Límite real del CLI:** `meta ads adset create` solo acepta `--targeting-countries` (país). **NO** pone intereses, edad, género, comportamientos, públicos personalizados/similares ni placements. Y `meta ads adset update` **no** puede tocar la segmentación. **No existe** ningún comando `meta ads targeting search`.
+
+**La solución:** el paquete `meta-ads` trae el **SDK oficial `facebook-business`** de Python. Con un script corto haces TODA la segmentación del Administrador de Anuncios. El intérprete correcto (el del propio CLI, ya trae el SDK) es:
+
+```bash
+# Ruta por defecto (Linux / WSL / Mac):
+PY=~/.local/share/uv/tools/meta-ads/bin/python
+# Alternativa portable si `uv` está en el PATH:
+PY="$(uv tool dir)/meta-ads/bin/python"
+# Cargar credenciales antes de correr cualquier script:
+set -a && source ~/.env-meta-ads && set +a
+```
+
+### Flujo recomendado
+1. Crea campaña y conjunto con el **CLI** (con `--targeting-countries` para el país base).
+2. **Enriquece la segmentación** del conjunto con el **SDK** (intereses, edad, género).
+
+### Paso 1 — Buscar los IDs de interés
+
+```python
+# buscar_intereses.py   →   $PY buscar_intereses.py
+import os
+from facebook_business.api import FacebookAdsApi
+from facebook_business.adobjects.adaccount import AdAccount
+
+FacebookAdsApi.init(access_token=os.environ["ACCESS_TOKEN"])
+acct = AdAccount(os.environ["AD_ACCOUNT_ID"])
+
+RUIDO = ("acceso a facebook", "dispositivo", "propietario de", "galaxy", "vivo",
+         "oppo", "cumplen años", "recién casados", "celular")  # basura frecuente
+
+for q in ["Emprendimiento", "Inteligencia artificial", "Marketing digital", "E-commerce"]:
+    print(f"\n### '{q}'")
+    for r in acct.get_targeting_search(params={"q": q, "type": "adinterest", "limit": 8}):
+        d = r._data if hasattr(r, "_data") else dict(r)
+        nombre = d.get("name", ""); tam = d.get("audience_size_lower_bound") or 0
+        if any(n in nombre.lower() for n in RUIDO):   # filtra el ruido
+            continue
+        print(f"  • {nombre}  (ID {d.get('id')})  ~{tam:,}")
+```
+
+⚠️ Los **nombres de personas/gurús** (ej. "Alex Hormozi") casi nunca son intereses segmentables — devuelven basura. Segmenta por **temas** (emprendimiento, IA, marketing, e-commerce), no por personas.
+
+### Paso 2 — Aplicar la segmentación a un conjunto existente
+
+```python
+# segmentar.py   →   pon tu ADSET_ID y los IDs que elegiste, luego  $PY segmentar.py
+import os
+from facebook_business.api import FacebookAdsApi
+from facebook_business.adobjects.adset import AdSet
+
+FacebookAdsApi.init(access_token=os.environ["ACCESS_TOKEN"])
+ADSET_ID = "1234567890"          # <-- id de tu conjunto (meta ads adset list)
+
+targeting = {
+    "geo_locations": {"countries": ["CO", "MX", "PE", "EC", "CL", "AR"]},
+    "age_min": 25,
+    "age_max": 55,
+    "genders": [],               # [] = todos ; [1] = hombres ; [2] = mujeres
+    "flexible_spec": [
+        # Grupo A  Y  Grupo B  (intersección). Dentro de cada grupo, los intereses van con O.
+        {"interests": [
+            {"id": 6003371567474, "name": "Espíritu empresarial"},
+            {"id": 6003221485467, "name": "Comercio electrónico"},
+        ]},
+        {"interests": [
+            {"id": 6002898176962, "name": "Inteligencia artificial"},
+            {"id": 6003127206524, "name": "Marketing digital"},
+        ]},
+    ],
+    "targeting_automation": {"advantage_audience": 0},  # 0 = mandan tus intereses ; 1 = Advantage+ amplía
+}
+
+AdSet(ADSET_ID).api_update(params={"targeting": targeting})
+print("✅ Segmentación aplicada")
+```
+
+**Cómo funciona `flexible_spec`:** cada bloque `{"interests": [...]}` significa "cumple **al menos uno**" (O interno). Varios bloques se combinan con **Y** (intersección). El ejemplo = *(negocios O e-commerce)* **Y** *(IA O marketing)* → gente de negocios que además le interesa la IA. Un solo bloque con todos los intereses = audiencia amplia (O de todo).
+
+**Verificar lo aplicado** (alcance estimado incluido):
+
+```python
+a = AdSet(ADSET_ID); a.api_get(fields=["name", "targeting"])
+print(a["targeting"])
+est = a.get_delivery_estimate(fields=["estimate_mau_lower_bound", "estimate_mau_upper_bound"])
+print("Alcance:", est[0]._data if est else "s/d")
+```
+
+### Gotchas de segmentación (aprendidos en producción)
+
+| Síntoma | Causa | Fix |
+|---|---|---|
+| `Se requiere la marca de público Advantage` | Falta `targeting_automation.advantage_audience` | Añádelo con `0` o `1` |
+| `age_max no puede ser menor a 65` | Con `advantage_audience: 1` no se permite edad máx < 65 | Usa `advantage_audience: 0` para fijar 25–55, o no pongas `age_max` |
+| El conjunto exige `bid_amount` al crearse | La cuenta tiene estrategia de puja con **tope** por defecto | Pasa `--bid-amount` (CLI) o `bid_amount` (SDK), **en centavos**. Un tope alto casi no restringe (el gasto lo topa el presupuesto diario) |
+| Los intereses no "pegan" / se amplía solo | `advantage_audience: 1` amplía más allá de tus intereses | Pon `advantage_audience: 0` |
+| La búsqueda de interés devuelve dispositivos/basura | Ruido normal del endpoint | Filtra por lista de palabras (ver script) |
+| `must be a valid Instagram account id` con `instagram_actor_id` | Campo viejo, ya no sirve | Usa **`instagram_user_id`** en el `object_story_spec` del creativo |
+
+**Regla de oro:** todo lo que el Administrador de Anuncios deja tocar en segmentación se puede hacer con `AdSet(id).api_update(params={"targeting": {...}})`. El CLI es para el flujo rápido (país + presupuesto + puja); el SDK es para la segmentación fina.
+
+---
+
 ## Objetivos (`--objective`) más usados
 
 | Objective | Cuándo usarlo |
@@ -202,8 +308,8 @@ Flag global. Va antes del subcomando: `meta -o json ads campaign list`.
 
 ## Referencia: documentación oficial
 
-- CLI: [Meta Ads CLI docs](https://developers.facebook.com/docs/marketing-api/ads-cli)
-- Marketing API: [Marketing API reference](https://developers.facebook.com/docs/marketing-api)
-- Targeting specs: `meta ads targeting search --query "..."` para encontrar interest IDs
+- CLI: la referencia autorizada es `meta --help` y `meta ads <recurso> --help` en local
+- Marketing API / SDK: [Marketing API reference](https://developers.facebook.com/docs/marketing-api) — el SDK `facebook-business` viene con el CLI (ver sección **Segmentación avanzada**)
+- Intereses / targeting: **no** existe `meta ads targeting search`; usa `AdAccount(id).get_targeting_search(...)` del SDK (ver sección **Segmentación avanzada**)
 
 Si el usuario pregunta por un comando exacto que no esté aquí, sugerir `meta ads <recurso> --help` para ver flags disponibles.
